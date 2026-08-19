@@ -1,0 +1,917 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Healaurora</title>
+<style>
+  /* 규칙: 스크롤 없음, 캔버스가 화면을 100% 채움, 화면 위 UI 0개 */
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#03040A; overflow:hidden; }
+  body { cursor:none; touch-action:none; -webkit-tap-highlight-color:transparent; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; display:block; }
+  #bg { filter: blur(64px); opacity:.62; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="fx"></canvas>
+<script>
+(function () {
+  'use strict';
+
+  /* ── 5번: 팔레트. 이 5색 외의 임의 색은 쓰지 않는다 ───────────── */
+  var BG     = [5, 6, 14];      /* #05060E 심연 */
+  var CYAN   = [110, 231, 249]; /* #6EE7F9 */
+  var VIOLET = [167, 139, 250]; /* #A78BFA */
+  var PINK   = [244, 114, 182]; /* #F472B6 */
+  var GOLD   = [253, 230, 138]; /* #FDE68A — 화면의 5% 이내 */
+  var GREEN  = [  0, 255, 165]; /* #00FFA5 오로라 초록 — 드래그 구름에만 */
+  var MOON   = [226, 242, 255]; /* #E2F2FF 달무리 흰빛 — 드래그 구름에만 */
+  var LIGHTS = [CYAN, VIOLET, PINK, GOLD, GREEN, MOON];
+  var WEIGHT = [0.42, 0.30, 0.24, 0.04];   /* 떠다니는 먼지빛은 앞의 4색만 쓴다 */
+
+  function rgba(c, a) { return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + a + ')'; }
+  var TAU = Math.PI * 2;
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+
+  var bgCv = document.getElementById('bg');
+  var fxCv = document.getElementById('fx');
+  var bctx = bgCv.getContext('2d');
+  var ctx  = fxCv.getContext('2d');
+
+  var W = 0, H = 0, MIN = 0, DPR = 1;
+  var quality = { density: 1, passes: 2, dprScale: 1 };
+
+  /* ── 아주 부드러운 빛무리 스프라이트 ────────────────────────────
+     밝은 알맹이(머리)를 없애고 안개처럼 번지게 만든다.
+     → 알갱이가 '올챙이'가 아니라 '떠다니는 먼지빛'으로 보이게 하는 핵심 */
+  function makeSprite(c) {
+    var s = 96, cv = document.createElement('canvas');
+    cv.width = cv.height = s;
+    var g2 = cv.getContext('2d');
+    var g = g2.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+    g.addColorStop(0.00, rgba(c, 0.62));
+    g.addColorStop(0.14, rgba(c, 0.34));
+    g.addColorStop(0.34, rgba(c, 0.13));
+    g.addColorStop(0.62, rgba(c, 0.035));
+    g.addColorStop(1.00, rgba(c, 0));
+    g2.fillStyle = g;
+    g2.fillRect(0, 0, s, s);
+    return cv;
+  }
+  var sprites = LIGHTS.map(makeSprite);
+
+  /* ── 배경 성운 (한층 어둡게) ──────────────────────────────────── */
+  var blobs = [
+    { c: VIOLET, r: 0.82, sx: 0.021, sy: 0.017, px: 0.4, py: 1.9, ax: 0.30, ay: 0.24, a: 0.28 },
+    { c: CYAN,   r: 0.68, sx: 0.016, sy: 0.024, px: 2.6, py: 0.7, ax: 0.34, ay: 0.28, a: 0.22 },
+    { c: PINK,   r: 0.56, sx: 0.027, sy: 0.014, px: 5.1, py: 3.3, ax: 0.28, ay: 0.30, a: 0.16 },
+    { c: VIOLET, r: 0.44, sx: 0.013, sy: 0.029, px: 1.2, py: 4.6, ax: 0.36, ay: 0.22, a: 0.13 },
+    { c: CYAN,   r: 0.36, sx: 0.031, sy: 0.019, px: 3.8, py: 2.2, ax: 0.24, ay: 0.34, a: 0.11 }
+  ];
+  /* 성운의 크기는 열 때마다 다르고, 떠 있는 동안에도 느리게 부풀었다 줄어든다 */
+  for (var bI = 0; bI < blobs.length; bI++) {
+    blobs[bI].r *= 0.62 + Math.random() * 0.85;
+    blobs[bI].rv = 0.14 + Math.random() * 0.30;
+    blobs[bI].rs = 0.010 + Math.random() * 0.028;
+    blobs[bI].rp = Math.random() * TAU;
+  }
+
+  var particles = [], stars = [], auroras = [];
+  var pointer = { x: -9999, y: -9999, has: false, strength: 0, last: -99 };
+
+  function pickColor() {
+    var r = Math.random();
+    for (var i = 0; i < WEIGHT.length; i++) { r -= WEIGHT[i]; if (r <= 0) return i; }
+    return 0;
+  }
+
+  function targetCount() {
+    return Math.round(clamp((W * H) / 4200, 110, 520) * quality.density);
+  }
+
+  function makeParticle() {
+    /* 70%는 거의 멈춘 먼지빛, 30%만 느리게 흐른다 → 꼬리가 생기지 않는다 */
+    var slow = Math.random() < 0.7;
+    return {
+      x: Math.random() * W,
+      y: Math.random() * H,
+      vx: 0, vy: 0,
+      spd: slow ? (0.10 + Math.random() * 0.22) : (0.35 + Math.random() * 0.5),
+      size: 0.7 + Math.random() * 2.2,
+      c: pickColor(),
+      base: 0.16 + Math.random() * 0.34,
+      glow: 0,
+      ph: Math.random() * TAU,
+      tw: 0.18 + Math.random() * 0.5
+    };
+  }
+
+  function syncParticles() {
+    var n = targetCount();
+    while (particles.length < n) particles.push(makeParticle());
+    if (particles.length > n) particles.length = n;
+  }
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight; MIN = Math.min(W, H);
+    DPR = Math.min(window.devicePixelRatio || 1, 2) * quality.dprScale;
+
+    fxCv.width  = Math.max(1, Math.round(W * DPR));
+    fxCv.height = Math.max(1, Math.round(H * DPR));
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    bgCv.width  = Math.max(1, Math.round(W * 0.16));
+    bgCv.height = Math.max(1, Math.round(H * 0.16));
+
+    stars = [];
+    var sn = Math.round(clamp((W * H) / 9000, 50, 320));
+    for (var i = 0; i < sn; i++) {
+      stars.push({
+        x: Math.random() * W, y: Math.random() * H,
+        r: 0.25 + Math.random() * 0.85,
+        a: 0.10 + Math.random() * 0.38,
+        ph: Math.random() * TAU,
+        sp: 0.25 + Math.random() * 0.7,
+        c: Math.random() < 0.08 ? GOLD : (Math.random() < 0.5 ? CYAN : VIOLET)
+      });
+    }
+    syncParticles();
+  }
+
+  function flowAngle(x, y, t) {
+    return (
+      Math.sin(x * 0.00161 + t * 0.170) +
+      Math.cos(y * 0.00137 - t * 0.131) +
+      Math.sin((x * 0.00091 + y * 0.00113) + t * 0.073)
+    ) * Math.PI;
+  }
+
+  function drawBackground(t) {
+    var bw = bgCv.width, bh = bgCv.height, bmin = Math.min(bw, bh);
+    bctx.globalCompositeOperation = 'source-over';
+    bctx.fillStyle = rgba(BG, 1);
+    bctx.fillRect(0, 0, bw, bh);
+    bctx.globalCompositeOperation = 'lighter';
+    for (var i = 0; i < blobs.length; i++) {
+      var b = blobs[i];
+      var x = (0.5 + Math.cos(t * b.sx + b.px) * b.ax) * bw;
+      var y = (0.5 + Math.sin(t * b.sy + b.py) * b.ay) * bh;
+      var r = b.r * bmin * (1 + Math.sin(t * b.rs + b.rp) * b.rv);
+      var g = bctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0.00, rgba(b.c, b.a));
+      g.addColorStop(0.45, rgba(b.c, b.a * 0.26));
+      g.addColorStop(1.00, rgba(b.c, 0));
+      bctx.fillStyle = g;
+      bctx.beginPath(); bctx.arc(x, y, r, 0, TAU); bctx.fill();
+    }
+    /* 가장자리를 어둠으로 눌러 화면 중앙만 은은하게 남긴다 */
+    bctx.globalCompositeOperation = 'source-over';
+    var v = bctx.createRadialGradient(bw / 2, bh / 2, 0, bw / 2, bh / 2, Math.max(bw, bh) * 0.72);
+    v.addColorStop(0.00, rgba(BG, 0));
+    v.addColorStop(0.55, rgba(BG, 0.35));
+    v.addColorStop(1.00, rgba(BG, 0.92));
+    bctx.fillStyle = v;
+    bctx.fillRect(0, 0, bw, bh);
+  }
+
+  /* ── 3-2) 클릭 → 3배 확장 + 오로라 띠 회전 ─────────────────────── */
+  var LIFE = 15, GROW = 0.5, SPIN = 10, MAX_AURORA = 3;
+
+  var BAND_C = [CYAN, VIOLET, PINK, GREEN, MOON];
+
+  function spawnAurora(x, y, t) {
+    /* 띠 개수는 1~5개 무작위 — 같은 모양이 두 번 나오지 않는다 */
+    var n = 1 + ((Math.random() * 5) | 0);
+    var bands = [];
+    var c0 = (Math.random() * BAND_C.length) | 0;
+    for (var i = 0; i < n; i++) {
+      bands.push({
+        c: BAND_C[(c0 + i + (Math.random() < 0.35 ? 1 : 0)) % BAND_C.length],
+        mul: 1.25 + i * (0.28 + Math.random() * 0.30) + Math.random() * 0.25,
+        sweep: 1.3 + Math.random() * 1.7,
+        dir: Math.random() < 0.5 ? -1 : 1,
+        ph: Math.random() * TAU,
+        tilt: Math.random() * TAU,
+        sq: 0.30 + Math.random() * 0.62,
+        sd: Math.random() * 50,
+        sp: 0.80 + Math.random() * 0.45         /* 도는 속도도 띠마다 조금씩 다르다 */
+      });
+    }
+    auroras.push({
+      x: x, y: y, t0: t,
+      r0: MIN * (0.040 + Math.random() * 0.035),
+      seed: Math.random() * 100,
+      bands: bands
+    });
+    while (auroras.length > MAX_AURORA) auroras.shift();
+
+    var R = MIN * 0.22;
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      var dx = p.x - x, dy = p.y - y, d = Math.hypot(dx, dy) || 1;
+      if (d < R) {
+        var f = 1 - d / R;
+        p.vx += (dx / d) * f * 55;
+        p.vy += (dy / d) * f * 55;
+        p.glow = Math.min(1, p.glow + f * 0.7);
+      }
+    }
+  }
+
+  /* 결이 일정하지 않게 흔들리는 값 — 오로라가 '그려진 선'으로 안 보이게 한다 */
+  function wisp(f, t, seed) {
+    return 0.5 +
+      0.30 * Math.sin(f * 13.7 + t * 1.30 + seed) +
+      0.20 * Math.sin(f * 31.3 - t * 0.70 + seed * 2.3);
+  }
+
+  function drawAuroras(t) {
+    var CAP = MIN * 0.30;   /* 규칙: 확장 전체 지름이 화면의 60%를 넘지 않는다 */
+    for (var i = auroras.length - 1; i >= 0; i--) {
+      var a = auroras[i];
+      var age = t - a.t0;
+      if (age > LIFE) { auroras.splice(i, 1); continue; }
+
+      var grow = easeOut(Math.min(age / GROW, 1));
+      var coreR = a.r0 * (1 + 2 * grow);                 /* 0.5초에 걸쳐 3배 */
+      var env = Math.min(age / 0.6, 1) * (age > LIFE - 4 ? (LIFE - age) / 4 : 1);
+
+      /* 중심의 확장된 빛 — 타지 않게 아주 옅게, 두 색이 섞이며 번진다 */
+      var cA = a.bands[0].c, cB = a.bands[a.bands.length - 1].c;
+      var g = ctx.createRadialGradient(a.x, a.y, 0, a.x, a.y, coreR * 1.15);
+      g.addColorStop(0.00, rgba(cA, 0.13 * env));
+      g.addColorStop(0.30, rgba(cA, 0.06 * env));
+      g.addColorStop(0.65, rgba(cB, 0.025 * env));
+      g.addColorStop(1.00, rgba(cB, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(a.x, a.y, coreR * 1.15, 0, TAU); ctx.fill();
+
+      /* 오로라 띠: 선이 아니라, 궤도를 따라 늘어선 빛의 커튼으로 그린다 */
+      for (var bi = 0; bi < a.bands.length; bi++) {
+        var b = a.bands[bi];
+        var rx = Math.min(coreR * b.mul, CAP);
+        var ry = rx * b.sq;
+        var spin = b.ph + (age / SPIN) * TAU * b.dir * b.sp;
+        var ct = Math.cos(b.tilt), st = Math.sin(b.tilt);
+        /* 띠가 많을수록 가닥 수를 줄여 5개일 때도 30fps를 지킨다 */
+        var N = Math.max(14, Math.round((quality.passes > 1 ? 44 : 22) / Math.sqrt(a.bands.length)));
+        var sp = sprites[LIGHTS.indexOf(b.c)] || sprites[0];
+
+        for (var k = 0; k < N; k++) {
+          var f = k / (N - 1);
+          var ang = spin + b.sweep * f;
+
+          var n1 = clamp(wisp(f, t, b.sd), 0, 1);
+          if (n1 < 0.24) continue;                          /* 군데군데 끊어진다 */
+          var n2 = clamp(wisp(f * 2.3 + 0.7, t * 0.55, b.sd + 9), 0, 1);
+          var n3 = clamp(wisp(f * 0.7 + 2.1, t * 0.35, b.sd + 21), 0, 1);
+          var rr = 1 + (n3 - 0.5) * 0.24;                   /* 궤도가 매끄럽지 않게 흔들린다 */
+
+          var ex = Math.cos(ang) * rx * rr, ey = Math.sin(ang) * ry * rr;
+          var px = a.x + ex * ct - ey * st;
+          var py = a.y + ex * st + ey * ct;
+
+          /* 접선 방향 → 커튼은 그 수직으로 드리운다 */
+          var tdx = -Math.sin(ang) * rx, tdy = Math.cos(ang) * ry;
+          var rot = Math.atan2(tdx * st + tdy * ct, tdx * ct - tdy * st) + Math.PI / 2;
+
+          var taper = Math.pow(Math.sin(f * Math.PI), 0.6);     /* 양 끝이 스르르 사라진다 */
+          var al = taper * env * (0.08 + n1 * 0.52);
+          if (al <= 0.004) continue;
+
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(rot);
+
+          /* 1) 넓게 퍼진 안개층 */
+          var hw = rx * (0.16 + n3 * 0.16), hh = rx * (0.16 + n2 * 0.34);
+          ctx.globalAlpha = al * 0.30;
+          ctx.drawImage(sp, -hw / 2, -hh * 0.42, hw, hh);
+
+          /* 2) 길이가 제각각인 빛의 결 — 실제 오로라의 커튼처럼 */
+          var cw = rx * (0.028 + n2 * 0.040), chh = rx * (0.20 + n1 * 0.75);
+          ctx.globalAlpha = al * 0.70;
+          ctx.drawImage(sp, -cw / 2, -chh * 0.34, cw, chh);
+
+          ctx.restore();
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  /* ── 3-2 확장) 드래그 → 구름·달무리가 흘러나온다 ─────────────────
+     블랙홀과 성운이 저마다 다른 방식으로 나타나 사라지듯,
+     5가지 형태 × 6가지 색 × 무작위 크기/수명으로 매번 다르게 피어난다 */
+  var DRAG_C = [0, 1, 2, 3, 4, 5];                       /* LIGHTS 색인 */
+  var DRAG_W = [0.20, 0.19, 0.15, 0.05, 0.22, 0.19];     /* 금빛은 5% */
+  var KINDS  = ['halo', 'bloom', 'veil', 'swirl', 'motes'];
+  var puffs = [];
+  var maxPuffs = 96;
+
+  function pickDrag() {
+    var r = Math.random();
+    for (var i = 0; i < DRAG_W.length; i++) { r -= DRAG_W[i]; if (r <= 0) return DRAG_C[i]; }
+    return 0;
+  }
+
+  function spawnPuff(x, y, vx, vy, t) {
+    var kind = KINDS[(Math.random() * KINDS.length) | 0];
+    var q = {
+      kind: kind, ci: pickDrag(),
+      x: x, y: y,
+      vx: vx * 0.30 + (Math.random() - 0.5) * 34,
+      vy: vy * 0.30 + (Math.random() - 0.5) * 34,
+      t0: t,
+      life: 2.2 + Math.random() * 4.2,                   /* 수명도 저마다 다르다 */
+      r0: MIN * (0.010 + Math.pow(Math.random(), 1.7) * 0.085),  /* 크기 무작위 */
+      rot: Math.random() * TAU,
+      dir: Math.random() < 0.5 ? -1 : 1,
+      seed: Math.random() * 100,
+      n: 3 + ((Math.random() * 6) | 0),
+      parts: []
+    };
+    if (kind === 'bloom' || kind === 'motes' || kind === 'swirl') {
+      for (var i = 0; i < q.n; i++) {
+        q.parts.push({
+          a: Math.random() * TAU,
+          d: 0.25 + Math.random() * 1.1,
+          s: 0.45 + Math.random() * 1.2,
+          o: 0.45 + Math.random() * 0.55,
+          sp: 0.4 + Math.random() * 1.4
+        });
+      }
+    }
+    puffs.push(q);
+    if (puffs.length > maxPuffs) puffs.splice(0, puffs.length - maxPuffs);
+  }
+
+  function drawPuffs(t, dt) {
+    var fr = Math.pow(0.962, dt * 60);
+    for (var i = puffs.length - 1; i >= 0; i--) {
+      var q = puffs[i];
+      var age = t - q.t0;
+      if (age > q.life) { puffs.splice(i, 1); continue; }
+
+      q.x += q.vx * dt; q.y += q.vy * dt;
+      q.vx *= fr; q.vy *= fr;
+
+      var k = age / q.life;
+      var env = Math.min(age / 0.30, 1) * Math.pow(1 - k, 1.7);
+      var grow = easeOut(k);
+      var c = LIGHTS[q.ci];
+      var sp = sprites[q.ci];
+      var j, pa, dd, px, py, s;
+
+      if (q.kind === 'halo') {
+        /* 달무리: 안이 빈 부드러운 고리가 넓게 퍼진다 */
+        var r = q.r0 * (1 + 3.4 * grow);
+        var g = ctx.createRadialGradient(q.x, q.y, r * 0.34, q.x, q.y, r);
+        g.addColorStop(0.00, rgba(c, 0));
+        g.addColorStop(0.58, rgba(c, 0.17 * env));
+        g.addColorStop(0.80, rgba(c, 0.07 * env));
+        g.addColorStop(1.00, rgba(c, 0));
+        ctx.fillStyle = g;
+        ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, TAU); ctx.fill();
+
+      } else if (q.kind === 'bloom') {
+        /* 뭉게구름: 여러 덩어리가 부풀며 흩어진다 */
+        for (j = 0; j < q.parts.length; j++) {
+          pa = q.parts[j];
+          dd = q.r0 * (0.3 + 2.4 * grow) * pa.d;
+          px = q.x + Math.cos(pa.a) * dd; py = q.y + Math.sin(pa.a) * dd;
+          s = q.r0 * (1.0 + 1.8 * grow) * pa.s;
+          ctx.globalAlpha = 0.30 * env * pa.o;
+          ctx.drawImage(sp, px - s / 2, py - s / 2, s, s);
+        }
+
+      } else if (q.kind === 'veil') {
+        /* 장막: 한 갈래가 길게 늘어나며 얇아진다 */
+        ctx.save();
+        ctx.translate(q.x, q.y);
+        ctx.rotate(q.rot + q.dir * age * 0.22);
+        var vw = q.r0 * (0.6 + 0.5 * grow), vh = q.r0 * (1.3 + 5.5 * grow);
+        ctx.globalAlpha = 0.26 * env;
+        ctx.drawImage(sp, -vw / 2, -vh / 2, vw, vh);
+        ctx.restore();
+
+      } else if (q.kind === 'swirl') {
+        /* 소용돌이: 덩어리들이 돌면서 바깥으로 감겨 나간다 */
+        for (j = 0; j < q.parts.length; j++) {
+          pa = q.parts[j];
+          var ang = q.seed + j * TAU / q.parts.length + q.dir * age * 1.5;
+          dd = q.r0 * (0.35 + 2.1 * grow) * pa.d;
+          px = q.x + Math.cos(ang) * dd; py = q.y + Math.sin(ang) * dd * 0.72;
+          s = q.r0 * (0.7 + 1.1 * grow) * pa.s;
+          ctx.globalAlpha = 0.28 * env * pa.o;
+          ctx.drawImage(sp, px - s / 2, py - s / 2, s, s);
+        }
+
+      } else {
+        /* 잔별: 작은 빛들이 제각기 다른 속도로 흩어진다 */
+        for (j = 0; j < q.parts.length; j++) {
+          pa = q.parts[j];
+          dd = q.r0 * 3.2 * grow * pa.d * pa.sp;
+          px = q.x + Math.cos(pa.a) * dd; py = q.y + Math.sin(pa.a) * dd;
+          s = q.r0 * (0.34 + 0.4 * (1 - grow)) * pa.s;
+          ctx.globalAlpha = 0.42 * env * pa.o * (0.5 + 0.5 * Math.sin(t * 3 * pa.sp + pa.a));
+          ctx.drawImage(sp, px - s / 2, py - s / 2, s, s);
+        }
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  /* ── 1번 확장) 유성: 크기·방향·속도가 제각각인 빛이 가로지른다 ────
+     가만히 보고만 있어도 단조롭지 않도록, 아무 때나 불쑥 지나간다 */
+  var meteors = [], nextMeteor = 2 + Math.random() * 4;
+  var METEOR_C = [0, 1, 2, 4, 5, 3];                       /* 청록·보라·분홍·초록·흰빛·금빛 */
+  var METEOR_W = [0.22, 0.16, 0.12, 0.14, 0.32, 0.04];     /* 금빛은 5% 이내 */
+
+  function spawnMeteor(t) {
+    var r = Math.random(), ci = 0;
+    for (var i = 0; i < METEOR_W.length; i++) { r -= METEOR_W[i]; if (r <= 0) { ci = METEOR_C[i]; break; } }
+
+    var big = Math.random() < 0.20;                        /* 다섯에 하나꼴로 큰 유성 */
+    var cx = W / 2, cy = H / 2;
+    var rad = Math.hypot(W, H) * 0.62;
+    var fromA = Math.random() * TAU;                       /* 어느 방향에서 올지 무작위 */
+    var sx = cx + Math.cos(fromA) * rad;
+    var sy = cy + Math.sin(fromA) * rad;
+    var tx = cx + (Math.random() - 0.5) * W * 0.9;         /* 어디를 지날지도 무작위 */
+    var ty = cy + (Math.random() - 0.5) * H * 0.9;
+    var dx = tx - sx, dy = ty - sy, d = Math.hypot(dx, dy) || 1;
+    var spd = big ? (200 + Math.random() * 190) : (400 + Math.random() * 560);
+
+    /* 궤도를 휜다: 속도 방향이 초당 조금씩 돌아가고(호), 한쪽으로 끌리는 힘도 받는다(포물선) */
+    var straight = Math.random() < 0.18;                   /* 다섯에 하나만 직선 */
+    var ga = Math.random() * TAU, gm = straight ? 0 : (30 + Math.random() * 150);
+
+    meteors.push({
+      x: sx, y: sy, vx: dx / d * spd, vy: dy / d * spd, ci: ci, t0: t,
+      cv: straight ? 0 : (Math.random() - 0.5) * 1.15,     /* 초당 휘어지는 각도 */
+      gx: Math.cos(ga) * gm, gy: Math.sin(ga) * gm,        /* 한쪽으로 끌리는 힘 */
+      len: big ? MIN * (0.11 + Math.random() * 0.17) : MIN * (0.035 + Math.random() * 0.085),
+      w:   big ? MIN * (0.011 + Math.random() * 0.015) : MIN * (0.0035 + Math.random() * 0.006),
+      a:   big ? (0.62 + Math.random() * 0.38) : (0.36 + Math.random() * 0.40),
+      tail: 3 + ((Math.random() * 4) | 0)
+    });
+    if (meteors.length > 14) meteors.shift();
+  }
+
+  function drawMeteors(t, dt) {
+    if (t > nextMeteor) {
+      spawnMeteor(t);
+      /* 가끔은 두세 개가 잇달아 쏟아진다 */
+      if (Math.random() < 0.22) { spawnMeteor(t); if (Math.random() < 0.4) spawnMeteor(t); }
+      nextMeteor = t + 1.8 + Math.random() * 7.5;
+    }
+
+    var m = Math.hypot(W, H) * 0.75;
+    for (var i = meteors.length - 1; i >= 0; i--) {
+      var q = meteors[i];
+
+      /* 방향이 서서히 돌아가고(호) + 한쪽으로 끌린다(포물선) */
+      if (q.cv) {
+        var ca = Math.cos(q.cv * dt), sa2 = Math.sin(q.cv * dt);
+        var nvx = q.vx * ca - q.vy * sa2;
+        q.vy = q.vx * sa2 + q.vy * ca; q.vx = nvx;
+      }
+      q.vx += q.gx * dt; q.vy += q.gy * dt;
+      q.x += q.vx * dt; q.y += q.vy * dt;
+
+      var age = t - q.t0;
+      var off = Math.hypot(q.x - W / 2, q.y - H / 2);
+      if (off > m || age > 14) { meteors.splice(i, 1); continue; }
+
+      var env = Math.min(age / 0.35, 1) * clamp((m - off) / (m * 0.30), 0, 1);
+      var rot = Math.atan2(q.vy, q.vx) + Math.PI / 2;
+      var sp = sprites[q.ci];
+
+      ctx.save();
+      ctx.translate(q.x, q.y);
+      ctx.rotate(rot);
+      /* 꼬리: 뒤로 갈수록 옅고 두껍게 흩어진다 */
+      for (var k = q.tail; k >= 1; k--) {
+        var f = k / q.tail;
+        var ll = q.len * f * 1.5, ww = q.w * (0.8 + f * 1.6);
+        ctx.globalAlpha = q.a * env * 0.26 * (1 - f * 0.55);
+        ctx.drawImage(sp, -ww / 2, -ll * 0.92, ww, ll);
+      }
+      /* 머리 */
+      var hs = q.w * 4.0;
+      ctx.globalAlpha = q.a * env;
+      ctx.drawImage(sp, -hs / 2, -hs / 2, hs, hs);
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ── 3-2 확장) 연속 클릭 3번 이상 → 우주가 한 번 열렸다 닫힌다 ────
+     작은 점에서 화면을 가득 채울 때까지 부풀었다가 다시 점으로 수렴한다.
+     폭발 방식은 5가지 중 무작위 — 볼 때마다 다른 우주가 열린다 */
+  var BURST_KINDS = ['nova', 'rays', 'ripple', 'spiral', 'shatter'];
+  var burst = null;
+
+  /* 한 점을 누른 채 가만히 있으면 하얀 원이 조여들며 기가 모이고, 끝에 터진다.
+     움직이면 드래그로 바뀌어 기가 풀린다 → 가만히 기다린 사람만 폭발을 본다 */
+  var hold = { on: false, ready: false, x: 0, y: 0, t0: 0, need: 10, p: 0, rt: 0 };
+  var lastBurst = -99;
+  var HOLD_MOVE = 0.055;       /* 화면의 5.5% 넘게 움직이면 모으던 기가 풀린다 */
+  var BURST_REST = 9;          /* 폭발 후 최소 9초는 다시 모이지 않는다 */
+
+  function spawnBurst(x, y, t) {
+    var kind = BURST_KINDS[(Math.random() * BURST_KINDS.length) | 0];
+    var b = {
+      kind: kind, x: x, y: y, t0: t,
+      pre: 1.35 + Math.random() * 0.35,         /* 터지기 직전, 우주가 숨을 들이마시는 시간 */
+      life: 2.4 + Math.random() * 1.6,
+      up: 0.26 + Math.random() * 0.12,          /* 부푸는 데 쓰는 시간 비율 */
+      hold: 0.12 + Math.random() * 0.12,        /* 가득 찬 채 머무는 시간 */
+      rot: Math.random() * TAU,
+      dir: Math.random() < 0.5 ? -1 : 1,
+      n: kind === 'ripple' ? (3 + ((Math.random() * 3) | 0)) : (6 + ((Math.random() * 13) | 0)),
+      tint: [CYAN, VIOLET, PINK, GREEN][(Math.random() * 4) | 0],   /* 가장자리에 번지는 색 */
+      parts: []
+    };
+    for (var i = 0; i < b.n; i++) {
+      b.parts.push({
+        a: Math.random() * TAU,
+        d: 0.45 + Math.random() * 0.65,
+        w: 0.35 + Math.random() * 1.5,
+        o: 0.45 + Math.random() * 0.55
+      });
+    }
+    /* 첫 당김. 이후 들이마시는 내내 계속 빨려드는 힘은 메인 루프에서 준다 */
+    for (var j = 0; j < particles.length; j++) {
+      var p = particles[j];
+      var dx = x - p.x, dy = y - p.y, d = Math.hypot(dx, dy) || 1;
+      var f = clamp(1 - d / (MIN * 1.2), 0.15, 1);
+      p.vx += (dx / d) * f * 70;
+      p.vy += (dy / d) * f * 70;
+    }
+    burst = b;
+  }
+
+  function updateHold(t, dt) {
+    var raw = 0;
+    if (hold.on && !burst && t - lastBurst > BURST_REST) {
+      raw = clamp((t - hold.t0) / hold.need, 0, 1);
+    }
+    if (raw > hold.p) hold.p = raw;                      /* 누르고 있으면 차오르고 */
+    else hold.p = Math.max(0, hold.p - 1.7 * dt);        /* 놓으면 서서히 풀린다 */
+
+    /* 다 조여들면 터지지 않고 기다린다. 터뜨리는 순간은 손을 떼는 사람이 정한다 */
+    if (raw >= 1) {
+      if (!hold.ready) { hold.ready = true; hold.rt = t; }
+    } else if (!hold.on) {
+      hold.ready = false;
+    }
+  }
+
+  function releaseHold(t, fire) {
+    if (fire && hold.ready && !burst && t - lastBurst > BURST_REST) {
+      lastBurst = t;
+      hold.p = 0;
+      hold.need = 9 + Math.random() * 2.5;               /* 필요한 시간도 매번 조금씩 다르다 */
+      spawnBurst(hold.x, hold.y, t);
+    }
+    hold.on = false; hold.ready = false;
+  }
+
+  /* 기가 모이는 동안, 하얀 원이 바깥에서 그 점으로 서서히 조여든다 */
+  function drawHold(t) {
+    if (burst || hold.p <= 0.004) return;
+    var p = hold.p;
+    for (var i = 0; i < 3; i++) {
+      var pi2 = clamp(p + i * 0.17, 0, 1.15);            /* 세 겹이 시차를 두고 따라 들어온다 */
+      var r = MIN * (0.50 - 0.475 * easeOut(Math.min(pi2, 1)));
+      if (r < MIN * 0.004) continue;
+      var al = (0.05 + 0.34 * Math.pow(p, 1.6)) * (i === 0 ? 1 : 0.45 - i * 0.12);
+      ctx.fillStyle = ringGrad(hold.x, hold.y, r, MOON, 0.90 - i * 0.03, al);
+      ctx.beginPath(); ctx.arc(hold.x, hold.y, r, 0, TAU); ctx.fill();
+    }
+    /* 한가운데에 씨앗 빛이 점점 밝아진다. 다 모이면 숨 쉬듯 뛰며 손 떼기를 기다린다 */
+    var pulse = hold.ready ? (1 + 0.42 * Math.sin((t - hold.rt) * 5.2)) : 1;
+    var cr = MIN * (0.012 + 0.05 * p * p) * pulse;
+    var g = ctx.createRadialGradient(hold.x, hold.y, 0, hold.x, hold.y, cr);
+    g.addColorStop(0.00, rgba(MOON, (0.10 + 0.55 * p * p) * (hold.ready ? 1.15 : 1)));
+    g.addColorStop(0.35, rgba(MOON, 0.06 + 0.22 * p));
+    g.addColorStop(1.00, rgba(MOON, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(hold.x, hold.y, cr, 0, TAU); ctx.fill();
+
+    /* 준비가 끝나면 1.1초마다 잔물결이 한 번씩 퍼져나간다 — "이제 놓아도 된다" */
+    if (hold.ready) {
+      var w = ((t - hold.rt) % 1.1) / 1.1;
+      var wr = MIN * (0.02 + 0.20 * easeOut(w));
+      ctx.fillStyle = ringGrad(hold.x, hold.y, wr, MOON, 0.86, 0.20 * (1 - w) * (1 - w));
+      ctx.beginPath(); ctx.arc(hold.x, hold.y, wr, 0, TAU); ctx.fill();
+    }
+  }
+
+  function ringGrad(x, y, r, c, inner, a) {
+    var g = ctx.createRadialGradient(x, y, Math.max(0.1, r * inner), x, y, Math.max(0.2, r));
+    g.addColorStop(0.00, rgba(c, 0));
+    g.addColorStop(0.72, rgba(c, a));
+    g.addColorStop(1.00, rgba(c, 0));
+    return g;
+  }
+
+  function drawBurst(t) {
+    if (!burst) return;
+    var b = burst;
+    var age = t - b.t0;
+    if (age > b.pre + b.life) { burst = null; return; }
+
+    /* 1단계: 숨을 들이마신다 — 화면이 한 번 어두워지고 씨앗 빛만 남는다.
+       어둠을 거친 뒤의 흰빛이 훨씬 강렬하게 느껴진다 */
+    if (age < b.pre) {
+      var d0 = age / b.pre;
+      ctx.globalCompositeOperation = 'destination-out';
+      ctx.fillStyle = 'rgba(0,0,0,' + (0.70 * d0 * d0).toFixed(3) + ')';
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = 'lighter';
+
+      var sr = MIN * 0.014 * (0.5 + d0 * 1.4);
+      var sg = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, sr * 7);
+      sg.addColorStop(0.00, rgba(MOON, 0.55 + 0.45 * d0));
+      sg.addColorStop(0.18, rgba(MOON, 0.30 * (0.4 + d0)));
+      sg.addColorStop(1.00, rgba(b.tint, 0));
+      ctx.fillStyle = sg;
+      ctx.beginPath(); ctx.arc(b.x, b.y, sr * 7, 0, TAU); ctx.fill();
+      return;
+    }
+
+    age -= b.pre;
+    var k = age / b.life, e;
+    if (k < b.up) e = easeOut(k / b.up);                       /* 점 → 화면 가득 */
+    else if (k < b.up + b.hold) e = 1;                         /* 잠시 머문다 */
+    else e = Math.pow(1 - (k - b.up - b.hold) / (1 - b.up - b.hold), 1.5);  /* 다시 점으로 */
+
+    /* 클릭한 자리에서 화면 구석까지 닿는 거리 */
+    var maxR = Math.max(
+      Math.hypot(b.x, b.y), Math.hypot(W - b.x, b.y),
+      Math.hypot(b.x, H - b.y), Math.hypot(W - b.x, H - b.y)
+    ) * 1.02;
+    var R = Math.max(0.5, maxR * e);
+    var sp = sprites[5];                                       /* 달무리 흰빛 */
+    var i, pa, ang, len, wq, px, py;
+
+    /* 중심의 새하얀 형광 덩어리 */
+    var g = ctx.createRadialGradient(b.x, b.y, 0, b.x, b.y, R);
+    g.addColorStop(0.00, rgba(MOON, 1.00 * e));
+    g.addColorStop(0.42, rgba(MOON, 0.72 * e));
+    g.addColorStop(0.74, rgba(b.tint, 0.28 * e));
+    g.addColorStop(1.00, rgba(b.tint, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(b.x, b.y, R, 0, TAU); ctx.fill();
+
+    /* 절정에는 화면 전체가 새하얗게 덮인다 (두 겹으로 덮어 완전히 태운다) */
+    var veil = Math.pow(clamp((e - 0.34) / 0.66, 0, 1), 1.35);
+    if (veil > 0.004) {
+      ctx.fillStyle = rgba(MOON, veil);
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    if (b.kind === 'nova') {
+      /* 충격파: 테두리 고리 하나가 앞서 달려나간다 */
+      ctx.fillStyle = ringGrad(b.x, b.y, R * 1.08, MOON, 0.80, 0.42 * e);
+      ctx.beginPath(); ctx.arc(b.x, b.y, R * 1.08, 0, TAU); ctx.fill();
+
+    } else if (b.kind === 'ripple') {
+      /* 물결: 속도가 다른 고리 여러 겹 */
+      for (i = 0; i < b.n; i++) {
+        var rr = R * (1 - i * (0.22 + 0.05 * ((i * 7) % 3)));
+        if (rr <= 1) continue;
+        ctx.fillStyle = ringGrad(b.x, b.y, rr, i % 2 ? b.tint : MOON, 0.84, 0.30 * e);
+        ctx.beginPath(); ctx.arc(b.x, b.y, rr, 0, TAU); ctx.fill();
+      }
+
+    } else if (b.kind === 'rays') {
+      /* 빛살: 사방으로 뻗는 광선이 천천히 돈다 */
+      for (i = 0; i < b.parts.length; i++) {
+        pa = b.parts[i];
+        ang = pa.a + b.rot + b.dir * age * 0.35;
+        len = R * pa.d * 2.0; wq = R * 0.035 * pa.w;
+        ctx.save();
+        ctx.translate(b.x, b.y); ctx.rotate(ang);
+        ctx.globalAlpha = 0.34 * e * pa.o;
+        ctx.drawImage(sp, -wq / 2, -len * 0.5, wq, len);
+        ctx.restore();
+      }
+
+    } else if (b.kind === 'spiral') {
+      /* 소용돌이: 팔이 감기며 퍼진다 */
+      for (i = 0; i < b.parts.length; i++) {
+        pa = b.parts[i];
+        for (var s2 = 1; s2 <= 9; s2++) {
+          var fr = s2 / 9;
+          ang = pa.a + b.rot + b.dir * (fr * 2.6 + age * 0.5);
+          var rd = R * fr * pa.d;
+          px = b.x + Math.cos(ang) * rd; py = b.y + Math.sin(ang) * rd;
+          var sz = R * (0.05 + 0.10 * fr) * pa.w;
+          ctx.globalAlpha = 0.22 * e * pa.o * (1 - fr * 0.4);
+          ctx.drawImage(sp, px - sz / 2, py - sz / 2, sz, sz);
+        }
+      }
+
+    } else {
+      /* 파편: 조각들이 흩어졌다 되돌아온다 */
+      for (i = 0; i < b.parts.length; i++) {
+        pa = b.parts[i];
+        ang = pa.a + b.rot;
+        var dist = R * pa.d * 1.15;
+        px = b.x + Math.cos(ang) * dist; py = b.y + Math.sin(ang) * dist;
+        len = R * 0.22 * pa.w; wq = R * 0.030 * pa.w;
+        ctx.save();
+        ctx.translate(px, py); ctx.rotate(ang + Math.PI / 2);
+        ctx.globalAlpha = 0.40 * e * pa.o;
+        ctx.drawImage(sp, -wq / 2, -len / 2, wq, len);
+        ctx.restore();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  /* ── 메인 루프 ──────────────────────────────────────────────── */
+  var prev = 0, elapsed = 0, bgAcc = 0, fpsAcc = 0, fpsFrames = 0, running = true;
+
+  function frame(now) {
+    if (!running) return;
+    requestAnimationFrame(frame);
+
+    now *= 0.001;
+    var dt = prev ? now - prev : 0.016;
+    prev = now;
+    if (dt > 0.05) dt = 0.05;
+    elapsed += dt;
+
+    fpsAcc += dt; fpsFrames++;
+    if (fpsAcc >= 1) {
+      var fps = fpsFrames / fpsAcc;
+      if (fps < 30) {
+        if (maxPuffs > 30) maxPuffs = Math.max(30, Math.round(maxPuffs * 0.7));
+        else if (quality.passes > 1) quality.passes = 1;
+        else if (quality.density > 0.36) { quality.density *= 0.8; syncParticles(); }
+        else if (quality.dprScale > 0.7) { quality.dprScale = 0.7; resize(); }
+      } else if (fps > 52) {
+        if (quality.density < 1) { quality.density = Math.min(1, quality.density * 1.08); syncParticles(); }
+        else if (quality.passes < 2) quality.passes = 2;
+        else if (maxPuffs < 96) maxPuffs = Math.min(96, maxPuffs + 8);
+      }
+      fpsAcc = 0; fpsFrames = 0;
+    }
+
+    bgAcc += dt;
+    if (bgAcc > 1 / 6) { drawBackground(elapsed); bgAcc = 0; }
+
+    var idle = elapsed - pointer.last;
+    var want = (pointer.has && idle < 10) ? 1 : 0;
+    pointer.strength += (want - pointer.strength) * Math.min(1, dt * (want ? 14 : 0.6));
+
+    /* 잔상을 짧게 — 꼬리(올챙이)가 남지 않도록 빠르게 걷어낸다 */
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = 'rgba(0,0,0,' + (1 - Math.pow(1 - 0.30, dt * 60)).toFixed(4) + ')';
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+
+    /* 별 */
+    ctx.globalAlpha = 1;
+    for (var si = 0; si < stars.length; si++) {
+      var s = stars[si];
+      var sa = s.a * (0.35 + 0.65 * Math.pow(Math.abs(Math.sin(elapsed * s.sp + s.ph)), 2));
+      ctx.fillStyle = rgba(s.c, sa);
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
+    }
+
+    /* 떠다니는 먼지빛 */
+    var R = MIN * 0.15;
+    var damp = Math.pow(0.90, dt * 60);
+    /* 들이마시는 동안에는 흐름을 거스르고 모든 빛이 그 점으로 끌려간다 */
+    var suck = (burst && elapsed - burst.t0 < burst.pre) ? burst : null;
+    var suckF = suck ? Math.pow((elapsed - suck.t0) / suck.pre, 0.6) : 0;
+    for (var pi = 0; pi < particles.length; pi++) {
+      var p = particles[pi];
+      var ang = flowAngle(p.x, p.y, elapsed);
+      p.vx += Math.cos(ang) * 70 * p.spd * dt;
+      p.vy += Math.sin(ang) * 70 * p.spd * dt;
+
+      if (suck) {
+        var sdx = suck.x - p.x, sdy = suck.y - p.y, sd = Math.hypot(sdx, sdy) || 1;
+        var sf = (150 + 520 * suckF) * (0.30 + 0.70 * clamp(1 - sd / (MIN * 1.4), 0, 1));
+        p.vx += (sdx / sd) * sf * dt;
+        p.vy += (sdy / sd) * sf * dt;
+      }
+
+      if (pointer.strength > 0.01) {
+        var dx = p.x - pointer.x, dy = p.y - pointer.y;
+        var d = Math.hypot(dx, dy);
+        if (d < R && d > 0.01) {
+          var f2 = (1 - d / R) * pointer.strength;
+          p.vx += (-dy / d) * f2 * 110 * dt - (dx / d) * f2 * 22 * dt;
+          p.vy += ( dx / d) * f2 * 110 * dt - (dy / d) * f2 * 22 * dt;
+          if (f2 > p.glow) p.glow = f2;
+        }
+      }
+
+      /* 기가 모이는 동안에는 빛 알갱이도 그 점으로 조금씩 끌려간다 */
+      if (hold.p > 0.05) {
+        var hdx = hold.x - p.x, hdy = hold.y - p.y, hd = Math.hypot(hdx, hdy) || 1;
+        var hf = 46 * hold.p * hold.p;
+        p.vx += (hdx / hd) * hf * dt;
+        p.vy += (hdy / hd) * hf * dt;
+      }
+
+      p.vx *= damp; p.vy *= damp;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      p.glow *= Math.pow(0.975, dt * 60);
+
+      var m = 60;
+      if (p.x < -m) p.x = W + m; else if (p.x > W + m) p.x = -m;
+      if (p.y < -m) p.y = H + m; else if (p.y > H + m) p.y = -m;
+
+      /* 느리게 나타났다 사라지는 숨결 */
+      var tw = 0.35 + 0.65 * Math.pow((Math.sin(elapsed * p.tw + p.ph) + 1) * 0.5, 1.6);
+      var sz = p.size * (9 + p.glow * 7);
+      ctx.globalAlpha = clamp(p.base * tw * (0.5 + p.glow * 0.8), 0, 1);
+      ctx.drawImage(sprites[p.c], p.x - sz / 2, p.y - sz / 2, sz, sz);
+    }
+    ctx.globalAlpha = 1;
+
+    /* 손끝을 따라다니는 빛무리 */
+    if (pointer.strength > 0.01) {
+      var gr = R * 0.9;
+      var pg = ctx.createRadialGradient(pointer.x, pointer.y, 0, pointer.x, pointer.y, gr);
+      pg.addColorStop(0.0, rgba(CYAN, 0.075 * pointer.strength));
+      pg.addColorStop(0.4, rgba(VIOLET, 0.03 * pointer.strength));
+      pg.addColorStop(1.0, rgba(VIOLET, 0));
+      ctx.fillStyle = pg;
+      ctx.beginPath(); ctx.arc(pointer.x, pointer.y, gr, 0, TAU); ctx.fill();
+    }
+
+    drawMeteors(elapsed, dt);
+    drawPuffs(elapsed, dt);
+    drawAuroras(elapsed);
+    updateHold(elapsed, dt);
+    drawHold(elapsed);
+    drawBurst(elapsed);
+  }
+
+  /* ── 입력: 마우스 이동 · 터치 · 클릭(탭) · 드래그 4가지뿐 ───────── */
+  var drag = { on: false, x: 0, y: 0, acc: 0, last: 0 };
+
+  function movePointer(e) {
+    var nx = e.clientX, ny = e.clientY;
+
+    /* 누른 자리에서 충분히 벗어나면 '모으기'가 아니라 '끌기'가 된다 */
+    if (hold.on && Math.hypot(nx - hold.x, ny - hold.y) > MIN * HOLD_MOVE) hold.on = false;
+
+    if (drag.on) {
+      var dx = nx - drag.x, dy = ny - drag.y;
+      var dist = Math.hypot(dx, dy);
+      drag.acc += dist;
+      /* 화면 크기의 2%만큼 끌 때마다, 그리고 0.045초 간격으로 한 덩이씩 */
+      if (drag.acc > MIN * 0.020 && elapsed - drag.last > 0.045) {
+        var inv = dist > 0.001 ? 1 / dist : 0;
+        spawnPuff(nx, ny, dx * inv * 90, dy * inv * 90, elapsed);
+        drag.acc = 0; drag.last = elapsed;
+      }
+      drag.x = nx; drag.y = ny;
+    }
+
+    pointer.x = nx; pointer.y = ny;
+    pointer.has = true; pointer.last = elapsed;
+  }
+
+  window.addEventListener('pointermove', movePointer, { passive: true });
+  window.addEventListener('pointerdown', function (e) {
+    pointer.x = e.clientX; pointer.y = e.clientY;
+    pointer.has = true; pointer.last = elapsed;
+    drag.on = true; drag.x = e.clientX; drag.y = e.clientY; drag.acc = 0; drag.last = elapsed;
+    spawnAurora(e.clientX, e.clientY, elapsed);
+    if (!burst && elapsed - lastBurst > BURST_REST) {
+      hold.on = true; hold.x = e.clientX; hold.y = e.clientY; hold.t0 = elapsed;
+    }
+  }, { passive: true });
+  /* 다 조여든 뒤 손을 떼는 순간이 폭발의 방아쇠 */
+  window.addEventListener('pointerup', function () { drag.on = false; releaseHold(elapsed, true); }, { passive: true });
+  window.addEventListener('pointercancel', function () { drag.on = false; releaseHold(elapsed, false); }, { passive: true });
+  window.addEventListener('pointerleave', function () { pointer.has = false; drag.on = false; releaseHold(elapsed, false); }, { passive: true });
+  window.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+  window.addEventListener('resize', resize);
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { running = false; }
+    else if (!running) { running = true; prev = 0; requestAnimationFrame(frame); }
+  });
+
+  resize();
+  drawBackground(0);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
